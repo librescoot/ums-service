@@ -102,8 +102,9 @@ type Service struct {
 }
 
 // rebootClaim tracks who must settle the MDB reboot-owner claim. While the
-// claim is held update-service leaves its pending MDB install alone and does
-// not retry once the claim is cleared, so a claim nobody settles strands it.
+// claim is held update-service leaves its pending MDB install alone, and once
+// it is cleared retries only at the next stand-by entry, so a claim nobody
+// settles leaves the MDB pending-reboot.
 type rebootClaim int
 
 const (
