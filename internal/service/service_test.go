@@ -196,6 +196,7 @@ func TestRequestModeCancelsRebootWatcherBeforeCancelledUMSOpRuns(t *testing.T) {
 		rebootWatcher: func() {
 			close(watcherCancelled)
 		},
+		rebootClaim: claimAwaiter,
 	}
 
 	service.requestMode("ums")
@@ -207,7 +208,15 @@ func TestRequestModeCancelsRebootWatcherBeforeCancelledUMSOpRuns(t *testing.T) {
 	}
 	service.mu.Lock()
 	current := service.currentOp
+	claim := service.rebootClaim
+	watcher := service.rebootWatcher
 	service.mu.Unlock()
+	if claim != claimOrphaned {
+		t.Fatalf("rebootClaim = %v, want the superseded awaiter's claim orphaned", claim)
+	}
+	if watcher != nil {
+		t.Fatal("cancelled reboot watcher is still registered")
+	}
 	select {
 	case <-current.done:
 	case <-time.After(time.Second):

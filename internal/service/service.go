@@ -43,10 +43,9 @@ const (
 	// expires with no install activity ends the wait early.
 	installAwaitTimeout = 10 * time.Minute
 	// installOverallCap bounds the total time the awaiter keeps the
-	// MDB reboot-ownership claim while waiting. On final expiry the
-	// claim is intentionally retained as a fail-safe (as before), but
-	// the cap must be generous enough to cover slow delta installs
-	// (observed ~12 min on the bench for 063513) with large margin.
+	// MDB reboot-ownership claim while waiting. It must be generous
+	// enough to cover slow delta installs (observed ~12 min on the bench
+	// for 063513) with large margin.
 	installOverallCap  = 2 * time.Hour
 	mdbRebootOwnerPath = "/run/librescoot/ums-mdb-reboot-owner"
 )
@@ -99,7 +98,23 @@ type Service struct {
 	serviceCtx    context.Context    // set in Run; parent for operation and reboot goroutines
 	rebootWatcher context.CancelFunc // cancel pending reboot goroutine; nil if none
 	rebootGen     int                // increments per startRebootWatcher; lets a stale goroutine know it's been superseded
+	rebootClaim   rebootClaim
 }
+
+// rebootClaim tracks who must settle the MDB reboot-owner claim. While the
+// claim is held update-service leaves its pending MDB install alone and does
+// not retry once the claim is cleared, so a claim nobody settles strands it.
+type rebootClaim int
+
+const (
+	claimNone rebootClaim = iota
+	// claimAwaiter: a live awaiter holds the claim and settles it on exit.
+	claimAwaiter
+	// claimOrphaned: the awaiter was superseded by a UMS re-entry. The claim
+	// stays held through that session; the next awaiter inherits it, or the
+	// operation that ends the session without one settles it.
+	claimOrphaned
+)
 
 func New(cfg *config.Config) (*Service, error) {
 	redisHost, redisPort, err := parseRedisAddr(cfg.RedisAddr)
@@ -352,6 +367,10 @@ func (s *Service) requestMode(target string) {
 	if isUMSTarget(target) && s.rebootWatcher != nil {
 		log.Println("Cancelling pending reboot watcher (re-entering UMS)")
 		s.rebootWatcher()
+		s.rebootWatcher = nil
+		if s.rebootClaim == claimAwaiter {
+			s.rebootClaim = claimOrphaned
+		}
 	}
 	s.currentOp = op
 	s.mu.Unlock()
@@ -381,6 +400,7 @@ func (s *Service) modeReachedLocked(target string) bool {
 
 func (s *Service) runOperation(op *operation) {
 	defer close(op.done)
+	defer s.settleOrphanedRebootClaim(op)
 	if op.ctx.Err() != nil {
 		return
 	}
@@ -737,6 +757,24 @@ func (s *Service) awaitInstallsAndReboot(ctx context.Context, queued update.Queu
 		s.setResult(result, "%s", withRefusalDetail(fmt.Sprintf(format, args...), queued.Refused))
 	}
 
+	// update-service normally owns MDB reboot scheduling. Claim it before
+	// publishing install requests so combined imports cannot reboot the MDB
+	// while the DBC is still rebooting, verifying, or committing. An awaiter
+	// also inherits a claim orphaned by an earlier, superseded cycle.
+	rebootPushed := false
+	if s.acquireRebootClaim(ctx, queued.MDB) {
+		stopRenewal := func() {}
+		defer func() {
+			stopRenewal()
+			s.finishRebootClaim(ctx, rebootPushed)
+		}()
+		if err := writeRebootClaim(s.client); err != nil {
+			setResult(resultError, "%v", err)
+			return
+		}
+		stopRenewal = s.renewRebootClaim()
+	}
+
 	source, err := update.NewIPCOTASource(s.client)
 	if err != nil {
 		logger.Error("reboot", "subscribe to ota hash: %v", err)
@@ -750,61 +788,6 @@ func (s *Service) awaitInstallsAndReboot(ctx context.Context, queued update.Queu
 	// rec.Stop closes the recording pump and forwards to source.Stop,
 	// so both exit at the end of every cycle.
 	defer rec.Stop()
-
-	// update-service normally owns MDB reboot scheduling. Claim it before
-	// publishing install requests so combined imports cannot reboot the MDB
-	// while the DBC is still rebooting, verifying, or committing. The claim is
-	// scoped to this awaiter and is cleared on every exit.
-	releaseRebootOwner := false
-	if queued.MDB {
-		if err := os.MkdirAll(filepath.Dir(mdbRebootOwnerPath), 0o755); err != nil {
-			setResult(resultError, "could not create MDB reboot owner directory: %v", err)
-			return
-		}
-		if err := os.WriteFile(mdbRebootOwnerPath, []byte("ums\n"), 0o644); err != nil {
-			setResult(resultError, "could not persist MDB reboot ownership: %v", err)
-			return
-		}
-		if err := s.client.HSet("ota", "reboot-owner:mdb", "ums"); err != nil {
-			_ = os.Remove(mdbRebootOwnerPath)
-			setResult(resultError, "could not claim MDB reboot ownership: %v", err)
-			return
-		}
-		ownerDone := make(chan struct{})
-		ownerStopped := make(chan struct{})
-		// Redis is volatile. Renew the claim while installs are being watched so
-		// a flush cannot hand MDB reboot ownership back to update-service in the
-		// middle of a combined DBC activation.
-		go func() {
-			defer close(ownerStopped)
-			ticker := time.NewTicker(2 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ownerDone:
-					return
-				case <-ticker.C:
-					if err := s.client.HSet("ota", "reboot-owner:mdb", "ums"); err != nil {
-						log.Printf("awaiter: failed to renew MDB reboot ownership: %v", err)
-					}
-				}
-			}
-		}()
-		defer func() {
-			close(ownerDone)
-			<-ownerStopped
-			if !releaseRebootOwner {
-				return
-			}
-			if err := s.client.HSet("ota", "reboot-owner:mdb", ""); err != nil {
-				log.Printf("awaiter: failed to clear MDB reboot ownership: %v", err)
-				return
-			}
-			if err := os.Remove(mdbRebootOwnerPath); err != nil && !os.IsNotExist(err) {
-				log.Printf("awaiter: failed to clear MDB reboot owner file: %v", err)
-			}
-		}()
-	}
 
 	for _, p := range queued.PendingPushes {
 		if _, perr := s.client.LPush(p.Channel, p.Value); perr != nil {
@@ -846,12 +829,6 @@ func (s *Service) awaitInstallsAndReboot(ctx context.Context, queued update.Queu
 			return
 		}
 	}
-
-	// All queued installers are now terminal — or the wait failed but
-	// InstallRecovered verified they recovered to their completed
-	// states. It is safe to release MDB reboot ownership on any
-	// subsequent return; the retained-claim paths returned above.
-	releaseRebootOwner = true
 
 	if queued.DBC && !queued.MDB {
 		setResult(resultRebootTriggered, "DBC reboot completed")
@@ -899,6 +876,7 @@ func (s *Service) awaitInstallsAndReboot(ctx context.Context, queued update.Queu
 		setResult(resultError, "could not trigger the MDB reboot: %v", err)
 		return
 	}
+	rebootPushed = true
 	setResult(resultRebootTriggered, "MDB reboot triggered")
 	logger.Logf("reboot", "MDB reboot triggered")
 	log.Println("awaiter: MDB reboot triggered")
@@ -955,12 +933,133 @@ func decideRebootOwnerAction(mdb, dbc, owner string, ownerHeld bool) ownerAction
 // clearRebootOwner removes the claim from Redis and from disk.
 func (s *Service) clearRebootOwner() {
 	if err := s.client.HSet("ota", "reboot-owner:mdb", ""); err != nil {
-		log.Printf("Failed to clear orphaned MDB reboot ownership: %v", err)
+		log.Printf("Failed to clear MDB reboot ownership: %v", err)
 		return
 	}
 	if err := os.Remove(mdbRebootOwnerPath); err != nil && !os.IsNotExist(err) {
-		log.Printf("Failed to clear orphaned MDB reboot owner file: %v", err)
+		log.Printf("Failed to clear MDB reboot owner file: %v", err)
 	}
+}
+
+// writeRebootClaim persists the claim on disk, where update-service checks
+// it first, and in Redis.
+func writeRebootClaim(client *ipc.Client) error {
+	if err := os.MkdirAll(filepath.Dir(mdbRebootOwnerPath), 0o755); err != nil {
+		return fmt.Errorf("could not create MDB reboot owner directory: %w", err)
+	}
+	if err := os.WriteFile(mdbRebootOwnerPath, []byte("ums\n"), 0o644); err != nil {
+		return fmt.Errorf("could not persist MDB reboot ownership: %w", err)
+	}
+	if err := client.HSet("ota", "reboot-owner:mdb", "ums"); err != nil {
+		return fmt.Errorf("could not claim MDB reboot ownership: %w", err)
+	}
+	return nil
+}
+
+// renewRebootClaim re-asserts the Redis claim until the returned stop
+// function is called. Redis is volatile; a flush must not hand MDB reboot
+// ownership back to update-service in the middle of a combined activation.
+func (s *Service) renewRebootClaim() func() {
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := s.client.HSet("ota", "reboot-owner:mdb", "ums"); err != nil {
+					log.Printf("awaiter: failed to renew MDB reboot ownership: %v", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-stopped
+	}
+}
+
+// acquireRebootClaim makes the awaiter responsible for the claim when it
+// queued an MDB install or an orphaned claim is waiting for an owner.
+func (s *Service) acquireRebootClaim(ctx context.Context, mdbQueued bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || (!mdbQueued && s.rebootClaim != claimOrphaned) {
+		return false
+	}
+	s.rebootClaim = claimAwaiter
+	return true
+}
+
+// finishRebootClaim settles the claim when its awaiter ends. A cancelled
+// awaiter leaves it held: a UMS re-entry has already orphaned it, and a
+// service stop leaves it to startup reconciliation.
+func (s *Service) finishRebootClaim(ctx context.Context, rebootPushed bool) {
+	s.mu.Lock()
+	owned := s.rebootClaim == claimAwaiter && ctx.Err() == nil
+	if owned {
+		s.rebootClaim = claimNone
+	}
+	s.mu.Unlock()
+	if !owned {
+		return
+	}
+	if rebootPushed {
+		s.clearRebootOwner()
+		return
+	}
+	s.settleRebootOwner()
+}
+
+// settleOrphanedRebootClaim settles an orphaned claim once op ends with no
+// UMS session attached and no awaiter to inherit it. A cancelled op is being
+// superseded; the operation replacing it decides.
+func (s *Service) settleOrphanedRebootClaim(op *operation) {
+	s.mu.Lock()
+	settle := s.rebootClaim == claimOrphaned && op.ctx.Err() == nil &&
+		s.umsModeType == "" && s.rebootWatcher == nil
+	if settle {
+		s.rebootClaim = claimNone
+	}
+	s.mu.Unlock()
+	if settle {
+		s.settleRebootOwner()
+	}
+}
+
+// settleRebootOwner releases a claim whose owner stopped waiting. A completed
+// MDB install is rebooted here, under the same vehicle-state gate as the
+// awaiter, because update-service already skipped it; anything still
+// installing goes back to update-service, which reboots it when it finishes.
+func (s *Service) settleRebootOwner() {
+	ota, err := s.client.HGetAll("ota")
+	if err == nil && decideRebootOwnerAction(ota["status:mdb"], ota["status:dbc"], "ums", true) == ownerAdopt {
+		if err := s.rebootAdoptedInstall(); err != nil {
+			log.Printf("Not rebooting into the completed MDB install: %v", err)
+		}
+	}
+	s.clearRebootOwner()
+}
+
+// rebootAdoptedInstall pushes the MDB reboot for a completed install whose
+// awaiter is gone, if the vehicle state allows it.
+func (s *Service) rebootAdoptedInstall() error {
+	state, err := s.client.HGet("vehicle", "state")
+	if err != nil {
+		return fmt.Errorf("cannot read vehicle state: %w", err)
+	}
+	if !rebootAllowedVehicleStates[state] {
+		return fmt.Errorf("vehicle state %q does not allow a reboot", state)
+	}
+	if _, err := s.client.LPush("scooter:power", "reboot"); err != nil {
+		return fmt.Errorf("trigger the MDB reboot: %w", err)
+	}
+	log.Printf("Adopted completed MDB install (pending-reboot) and triggered the MDB reboot")
+	return nil
 }
 
 // reconcileRebootOwner applies the startup decision for a stale claim.
@@ -981,27 +1080,15 @@ func (s *Service) reconcileRebootOwner(ota map[string]string) {
 	case ownerClear:
 		s.clearRebootOwner()
 	case ownerAdopt:
-		// Gate on the vehicle state exactly like the live awaiter: the
-		// reboot must only fire from stand-by, parked, or shutting-down.
-		state, err := s.client.HGet("vehicle", "state")
-		if err != nil {
-			log.Printf("Keeping MDB reboot ownership: cannot read vehicle state: %v", err)
-			return
-		}
-		if !rebootAllowedVehicleStates[state] {
-			log.Printf("Keeping MDB reboot ownership: vehicle state %q does not allow a reboot; a later restart or UMS cycle can adopt the completed install", state)
-			return
-		}
 		// Push the reboot before releasing the claim: a failed push must
 		// not hand ownership back to update-service while the MDB still
 		// sits at pending-reboot. A claim that lingers after a successful
 		// push self-heals at the next restart (the install is then idle).
-		if _, err := s.client.LPush("scooter:power", "reboot"); err != nil {
-			log.Printf("Failed to trigger the adopted MDB reboot: %v", err)
+		if err := s.rebootAdoptedInstall(); err != nil {
+			log.Printf("Keeping MDB reboot ownership: %v; a later restart or UMS cycle can adopt the completed install", err)
 			return
 		}
 		s.clearRebootOwner()
-		log.Printf("Adopted completed MDB install (pending-reboot) and triggered the MDB reboot")
 	}
 }
 
