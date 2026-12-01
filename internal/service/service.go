@@ -317,6 +317,13 @@ func (s *Service) requestMode(target string) {
 		s.mu.Unlock()
 		return
 	}
+	if current != nil && currentDone && isUMSTarget(target) && s.umsModeType != "" {
+		// The host still has the drive: re-running prep would fsck and mount
+		// the FAT image read-write underneath it.
+		s.switchUMSVariantLocked(target)
+		s.mu.Unlock()
+		return
+	}
 
 	var oldDone chan struct{}
 	publishIdle := false
@@ -349,6 +356,18 @@ func (s *Service) requestMode(target string) {
 	s.currentOp = op
 	s.mu.Unlock()
 	go s.runOperation(op)
+}
+
+// switchUMSVariantLocked changes the detach policy of an attached UMS gadget
+// without touching the exported drive. Callers hold s.mu.
+func (s *Service) switchUMSVariantLocked(target string) {
+	waitingForPC := s.detachCount > 0
+	s.umsModeType = target
+	s.detachCount = 0
+	if waitingForPC {
+		s.setLEDs(ledsUMSActive)
+	}
+	log.Printf("Switched UMS variant to %s; drive stays exported", target)
 }
 
 // modeReachedLocked reports whether the gadget has achieved target. Callers

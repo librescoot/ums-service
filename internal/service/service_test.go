@@ -157,7 +157,7 @@ func TestRequestModeUsesAchievedUMSVariant(t *testing.T) {
 		}
 	})
 
-	t.Run("different variant is re-prepared", func(t *testing.T) {
+	t.Run("different variant switches without re-preparing", func(t *testing.T) {
 		done := make(chan struct{})
 		close(done)
 		stable := &operation{
@@ -166,10 +166,8 @@ func TestRequestModeUsesAchievedUMSVariant(t *testing.T) {
 			cancel: func() {},
 			done:   done,
 		}
-		serviceCtx, stopService := context.WithCancel(context.Background())
-		stopService()
 		service := &Service{
-			serviceCtx:  serviceCtx,
+			serviceCtx:  context.Background(),
 			currentOp:   stable,
 			umsModeType: "ums",
 		}
@@ -178,14 +176,13 @@ func TestRequestModeUsesAchievedUMSVariant(t *testing.T) {
 
 		service.mu.Lock()
 		current := service.currentOp
+		variant := service.umsModeType
 		service.mu.Unlock()
-		if current == stable || current.target != "ums-by-dbc" {
-			t.Fatalf("current operation = %#v, want fresh ums-by-dbc preparation", current)
+		if current != stable {
+			t.Fatal("attached UMS gadget was re-prepared for a variant switch")
 		}
-		select {
-		case <-current.done:
-		case <-time.After(time.Second):
-			t.Fatal("fresh UMS variant preparation did not finish")
+		if variant != "ums-by-dbc" {
+			t.Fatalf("umsModeType = %q, want ums-by-dbc", variant)
 		}
 	})
 }
