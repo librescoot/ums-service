@@ -67,7 +67,7 @@ The service has no general command-line configuration; `--version` or `-version`
 | `REDIS_ADDR` | `localhost:6379` | Redis/Valkey address |
 | `REDIS_PASSWORD` | empty | Read into configuration but not currently passed to the Redis/Valkey IPC client |
 | `UMS_MAP_TIMEOUT` | `10m` | Per-map DBC-transfer timeout |
-| `UMS_SCRIPT_TIMEOUT` | `2m` | Per-script DBC-transfer timeout |
+| `UMS_SCRIPT_TIMEOUT` | `2m` | Per-script timeout: running `scripts/mdb.sh` on the MDB, and transferring and running `scripts/dbc.sh` on the DBC. A timed-out `mdb.sh` is killed with its whole process group. |
 | `UMS_MENDER_TIMEOUT` | `15m` | Per-Mender DBC-transfer timeout |
 
 Invalid timeout values are logged and fall back to their defaults. The virtual-drive path and size are currently configured in the program as `/data/usb.drive` and 1 GiB.

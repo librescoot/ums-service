@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/librescoot/ums-service/pkg/dbc"
@@ -40,19 +41,21 @@ func (r *Runner) PrepareUSB(ctx context.Context, usbMountPath string) error {
 	return nil
 }
 
-func (r *Runner) ProcessScripts(ctx context.Context, dbcTimeout time.Duration, logger *umslog.Logger, usbMountPath string) error {
+// ProcessScripts runs mdb.sh locally and dbc.sh on the DBC, each bounded by
+// timeout.
+func (r *Runner) ProcessScripts(ctx context.Context, timeout time.Duration, logger *umslog.Logger, usbMountPath string) error {
 	scriptsDir := filepath.Join(usbMountPath, "scripts")
 
 	if _, err := os.Stat(scriptsDir); os.IsNotExist(err) {
 		return nil
 	}
 
-	mdbErr := r.runMDBScript(scriptsDir)
-	dbcErr := r.runDBCScript(ctx, dbcTimeout, logger, scriptsDir)
+	mdbErr := r.runMDBScript(ctx, timeout, scriptsDir)
+	dbcErr := r.runDBCScript(ctx, timeout, logger, scriptsDir)
 	return errors.Join(mdbErr, dbcErr)
 }
 
-func (r *Runner) runMDBScript(scriptsDir string) error {
+func (r *Runner) runMDBScript(ctx context.Context, timeout time.Duration, scriptsDir string) error {
 	srcPath := filepath.Join(scriptsDir, "mdb.sh")
 	if _, err := os.Stat(srcPath); os.IsNotExist(err) {
 		return nil
@@ -71,7 +74,18 @@ func (r *Runner) runMDBScript(scriptsDir string) error {
 	}
 	defer os.Remove(tmpPath)
 
-	output, err := exec.Command("bash", tmpPath).CombinedOutput()
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "bash", tmpPath)
+	// Kill the whole process group: a background child holding the output
+	// pipe would otherwise keep CombinedOutput waiting after bash is gone.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	output, err := cmd.CombinedOutput()
+	if runCtx.Err() == context.DeadlineExceeded {
+		return scriptError("MDB script", fmt.Errorf("timed out after %s", timeout), output)
+	}
 	if err != nil {
 		return scriptError("MDB script", err, output)
 	}
