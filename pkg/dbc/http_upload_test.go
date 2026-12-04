@@ -52,7 +52,7 @@ func reservePort(t *testing.T) int {
 		t.Fatalf("listen: %v", err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
+	_ = ln.Close()
 	return port
 }
 
@@ -146,7 +146,7 @@ func TestStartUploadServerBootstrapsOverSSH(t *testing.T) {
 		srvMu.Lock()
 		defer srvMu.Unlock()
 		if srv != nil {
-			srv.Close()
+			_ = srv.Close()
 		}
 	})
 
@@ -164,7 +164,7 @@ func TestStartUploadServerBootstrapsOverSSH(t *testing.T) {
 			w.WriteHeader(http.StatusNotImplemented)
 		})}
 		srvMu.Unlock()
-		go srv.Serve(ln)
+		go func(s *http.Server) { _ = s.Serve(ln) }(srv)
 		return "cat > " + scriptPath
 	})
 
