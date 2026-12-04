@@ -188,7 +188,7 @@ func WaitForCompletion(ctx context.Context, source OTAStatusSource, q Queued, wi
 			}
 			return
 		}
-		delay := earliest.Add(ErrorSettleDuration).Sub(time.Now())
+		delay := time.Until(earliest.Add(ErrorSettleDuration))
 		if delay < 0 {
 			delay = 0
 		}

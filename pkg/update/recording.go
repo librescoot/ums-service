@@ -104,7 +104,7 @@ func InstallRecovered(rec *RecordingSource, q Queued) bool {
 	if q.MDB && rec.Last("mdb") != statusPendingReboot {
 		return false
 	}
-	if q.DBC && !(rec.Last("dbc") == statusIdle && rec.Saw("dbc", statusPendingReboot)) {
+	if q.DBC && (rec.Last("dbc") != statusIdle || !rec.Saw("dbc", statusPendingReboot)) {
 		return false
 	}
 	return true

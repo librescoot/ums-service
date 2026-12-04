@@ -906,8 +906,8 @@ func decideRebootOwnerAction(mdb, dbc, owner string, ownerHeld bool) ownerAction
 	if !ownerHeld && owner != "ums" {
 		return ownerKeep
 	}
-	switch {
-	case mdb == "pending-reboot":
+	switch mdb {
+	case "pending-reboot":
 		switch dbc {
 		case "downloading", "preparing", "installing", "pending-reboot":
 			// The DBC is still mid-install; adopting now would reboot
@@ -916,9 +916,9 @@ func decideRebootOwnerAction(mdb, dbc, owner string, ownerHeld bool) ownerAction
 		default:
 			return ownerAdopt
 		}
-	case mdb == "downloading" || mdb == "preparing" || mdb == "installing":
+	case "downloading", "preparing", "installing":
 		return ownerKeep
-	case mdb == "" || mdb == "idle" || mdb == "error" || mdb == "staged-noop":
+	case "", "idle", "error", "staged-noop":
 		if dbc == "downloading" || dbc == "preparing" || dbc == "installing" || dbc == "pending-reboot" {
 			// A DBC install may still be activating; keep the fail-safe
 			// claim until it settles.
